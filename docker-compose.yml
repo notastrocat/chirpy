@@ -1,0 +1,30 @@
+services:
+  # The Database Layer
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: chirpy
+      POSTGRES_USER: postgres
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./chirpy-data:/var/lib/postgresql/data
+
+  # Dev Environment (existing Dockerfile)
+  app:
+    build:
+        context: .
+        args:
+            UID: ${UID:-1000}
+            GID: ${GID:-1000}
+    volumes:
+      - .:/chirpy
+    stdin_open: true # Equivalent to -i
+    tty: true        # Equivalent to -t
+    depends_on:
+      - db
+    # environment:
+    #  - DATABASE_URL=postgres://postgres@db:5432/chirpy
+    ports:
+      - "8080:8080"

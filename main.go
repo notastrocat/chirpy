@@ -1,16 +1,34 @@
 package main
 
 import (
-	"fmt"
-	"net/http"
-	"sync/atomic"
 	"encoding/json"
+	"fmt"
 	"log"
-    "strings"
+	"net/http"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/joho/godotenv"
+	"github.com/google/uuid"
+	_ "github.com/lib/pq"
+
+	"database/sql"
+	"chirpy/internal/database"
 )
 
 type apiConfig struct {
 	fileServerHits atomic.Int32
+	platform       string
+	db             *database.Queries
+}
+
+type User struct {
+	ID        uuid.UUID `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Email     string    `json:"email"`
 }
 
 // 1. The Middleware: Increments the counter, then passes to the next handler
@@ -25,7 +43,7 @@ func (cfg *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
 func (cfg *apiConfig) handlerGetMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	
+
 	// Load the thread-safe value and format it into a string
 	s := fmt.Sprintf(`
     <html>
@@ -39,100 +57,194 @@ func (cfg *apiConfig) handlerGetMetrics(w http.ResponseWriter, r *http.Request) 
 }
 
 // 3. Terminal Handler: Resets the metrics to zero
-func (cfg *apiConfig) handlerResetMetrics(w http.ResponseWriter, r *http.Request) {
+func (cfg *apiConfig) handlerReset(w http.ResponseWriter, r *http.Request) {
+	if cfg.platform != "dev" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte("Forbidden"))
+		return
+	}
+
 	cfg.fileServerHits.Store(0) // Safely reset to 0
-	
+
+	numDeleted, err := cfg.db.DeleteAllUsers(r.Context())
+	if err != nil {
+		log.Printf("Error deleting all users: %v", err)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write([]byte("Internal Server Error"))
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
+
+	fmt.Fprintf(w, "Successfully reset metrics and deleted %d users", numDeleted)
 }
 
 func handleValidation(w http.ResponseWriter, r *http.Request) {
-    type reqParameters struct {
-        Body string `json:"body"`
-    }
-    
-    type resParameters struct {
-        CleanedBody string `json:"cleaned_body,omitempty"`
-        Error string `json:"error,omitempty"`
-    }
-    
-    decoder := json.NewDecoder(r.Body)
-    reqParams := reqParameters{}
-    err := decoder.Decode(&reqParams)
-    if err != nil {
-        log.Printf("Error decoding reqParams: %v", err)
-        resParams := resParameters{
-            Error: "Something went wrong",
-        }
-        
-        dat, marshalErr := json.Marshal(resParams)
-        if marshalErr != nil {
-            log.Printf("Error marshaling JSON: %v", marshalErr)
+	type reqParameters struct {
+		Body string `json:"body"`
+	}
+
+	type resParameters struct {
+		CleanedBody string `json:"cleaned_body,omitempty"`
+		Error       string `json:"error,omitempty"`
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	reqParams := reqParameters{}
+	err := decoder.Decode(&reqParams)
+	if err != nil {
+		log.Printf("Error decoding reqParams: %v", err)
+		resParams := resParameters{
+			Error: "Something went wrong",
+		}
+
+		dat, marshalErr := json.Marshal(resParams)
+		if marshalErr != nil {
+			log.Printf("Error marshaling JSON: %v", marshalErr)
 			w.WriteHeader(http.StatusInternalServerError)
 			return
-        }
+		}
 
-        w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write(dat)
 		return
-    }
-    
-    if len(reqParams.Body) > 140 {
-        log.Printf("chirp is too long: %d", len(reqParams.Body))
-        
-        resParams := resParameters{
-            Error: "Chirp is too long",
-        }
-        
-        dat, marshalErr := json.Marshal(resParams)
-        if marshalErr != nil {
-            log.Printf("Error marshaling JSON: %v", marshalErr)
+	}
+
+	if len(reqParams.Body) > 140 {
+		log.Printf("chirp is too long: %d", len(reqParams.Body))
+
+		resParams := resParameters{
+			Error: "Chirp is too long",
+		}
+
+		dat, marshalErr := json.Marshal(resParams)
+		if marshalErr != nil {
+			log.Printf("Error marshaling JSON: %v", marshalErr)
 			w.WriteHeader(http.StatusInternalServerError)
 			return
-        }
-        
-        w.Header().Set("Content-Type", "application/json")
+		}
+
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		w.Write(dat)
-        return
-    }
-    
-    badWords := map[string]bool{
+		return
+	}
+
+	badWords := map[string]bool{
 		"kerfuffle": true,
 		"sharbert":  true,
 		"fornax":    true,
 	}
-	
+
 	words := strings.Split(reqParams.Body, " ")
-	
+
 	for i, word := range words {
-	    lowerWord := strings.ToLower(word)
-	    
-	    if badWords[lowerWord] {
-	        words[i] = "****"
-	    }
+		lowerWord := strings.ToLower(word)
+
+		if badWords[lowerWord] {
+			words[i] = "****"
+		}
 	}
-	
+
 	cleanedChirp := strings.Join(words, " ")
-	
+
 	resParams := resParameters{
-	    CleanedBody: cleanedChirp,
+		CleanedBody: cleanedChirp,
 	}
 	dat, marshalErr := json.Marshal(resParams)
 	if marshalErr != nil {
-	    log.Printf("Error marshaling JSON: %v", marshalErr)
+		log.Printf("Error marshaling JSON: %v", marshalErr)
 		w.WriteHeader(http.StatusInternalServerError)
-		return  
+		return
 	}
-    
-    w.Header().Set("Content-Type", "application/json")
-    w.WriteHeader(http.StatusOK)
-    w.Write(dat)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write(dat)
+}
+
+func (cfg *apiConfig) handleUserCreation(w http.ResponseWriter, r *http.Request) {
+	type reqParameters struct {
+		Email string `json:"email"`
+	}
+	type resParameters struct {
+		Error string `json:"error,omitempty"`
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	reqParams := reqParameters{}
+	err := decoder.Decode(&reqParams)
+	if err != nil {
+		log.Printf("Error decoding reqParams: %v", err)
+		resParams := resParameters{
+			Error: "Something went wrong",
+		}
+
+		dat, marshalErr := json.Marshal(resParams)
+		if marshalErr != nil {
+			log.Printf("Error marshaling JSON: %v", marshalErr)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write(dat)
+		return
+	}
+
+	user, err := cfg.db.CreateUser(r.Context(), reqParams.Email)
+	if err != nil {
+		log.Printf("Error creating user: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	createdUser := User{
+		ID:        user.ID,
+		CreatedAt: user.CreatedAt,
+		UpdatedAt: user.UpdatedAt,
+		Email:     user.Email,
+	}
+
+	dat, marshalErr := json.Marshal(createdUser)
+	if marshalErr != nil {
+		log.Printf("Error marshaling JSON: %v", marshalErr)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	w.Write(dat)
 }
 
 func main() {
-	apiCfg := apiConfig{}
+	godotenv.Load()
+
+	dbURL := os.Getenv("DB_URL")
+	platform := os.Getenv("PLATFORM")
+
+	log.Printf("Attempting connection to DB: %s", dbURL)
+	log.Printf("Running on platform: %s", platform)
+
+	db, dbErr := sql.Open("postgres", dbURL)
+	if dbErr != nil {
+		log.Printf("Error opening a connection to DB! %v", dbErr)
+	}
+
+	dbQueries := database.New(db)
+
+	apiCfg := apiConfig{
+		db:             dbQueries,
+		fileServerHits: atomic.Int32{},
+		platform:       platform,
+	}
+
 	mux := http.NewServeMux()
 
 	// --- App Routing ---
@@ -155,15 +267,16 @@ func main() {
 
 	// Notice we use HandleFunc here because these are now standard handlers, not middlewares
 	mux.HandleFunc("GET /admin/metrics", apiCfg.handlerGetMetrics)
-	mux.HandleFunc("POST /admin/reset", apiCfg.handlerResetMetrics)
-	
-	mux.HandleFunc("POST /api/validate_chirp", handleValidation)
+	mux.HandleFunc("POST /admin/reset", apiCfg.handlerReset)
+
+	mux.HandleFunc("POST /api/chirps", handleValidation) // TODO: rename this to handleChirpCreation or something like that
+
+	mux.HandleFunc("POST /api/users", apiCfg.handleUserCreation)
 
 	s := http.Server{
-		Addr:    ":8080",
+		Addr:    "0.0.0.0:8080",
 		Handler: mux,
 	}
 
-	s.ListenAndServe()
+	log.Fatal(s.ListenAndServe())
 }
-
