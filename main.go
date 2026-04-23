@@ -31,7 +31,14 @@ type User struct {
 	Email     string    `json:"email"`
 }
 
-// 1. The Middleware: Increments the counter, then passes to the next handler
+type Chirp struct {
+	ID        uuid.UUID `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Body      string    `json:"body"`
+	UserID    uuid.UUID `json:"user_id"`
+}
+
 func (cfg *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg.fileServerHits.Add(1) // explicitly add 1
@@ -39,7 +46,6 @@ func (cfg *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
 	})
 }
 
-// 2. Terminal Handler: Just returns the current metrics
 func (cfg *apiConfig) handlerGetMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -56,7 +62,6 @@ func (cfg *apiConfig) handlerGetMetrics(w http.ResponseWriter, r *http.Request) 
 	w.Write([]byte(s))
 }
 
-// 3. Terminal Handler: Resets the metrics to zero
 func (cfg *apiConfig) handlerReset(w http.ResponseWriter, r *http.Request) {
 	if cfg.platform != "dev" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -82,13 +87,14 @@ func (cfg *apiConfig) handlerReset(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "Successfully reset metrics and deleted %d users", numDeleted)
 }
 
-func handleValidation(w http.ResponseWriter, r *http.Request) {
+func (cfg *apiConfig) handleValidation(w http.ResponseWriter, r *http.Request) {
 	type reqParameters struct {
-		Body string `json:"body"`
+		Body   string    `json:"body"`
+		UserID uuid.UUID `json:"user_id"`
 	}
 
 	type resParameters struct {
-		CleanedBody string `json:"cleaned_body,omitempty"`
+		// CleanedBody string `json:"cleaned_body,omitempty"`
 		Error       string `json:"error,omitempty"`
 	}
 
@@ -152,10 +158,25 @@ func handleValidation(w http.ResponseWriter, r *http.Request) {
 
 	cleanedChirp := strings.Join(words, " ")
 
-	resParams := resParameters{
-		CleanedBody: cleanedChirp,
+	createdChirp, err := cfg.db.CreateChirp(r.Context(), database.CreateChirpParams{
+		Body:   cleanedChirp,
+		UserID: reqParams.UserID,
+	})
+	if err != nil {
+		log.Printf("Error creating chirp: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
 	}
-	dat, marshalErr := json.Marshal(resParams)
+
+	jsonChirp := Chirp{
+		ID:        createdChirp.ID,
+		CreatedAt: createdChirp.CreatedAt,
+		UpdatedAt: createdChirp.UpdatedAt,
+		Body:      createdChirp.Body,
+		UserID:    createdChirp.UserID,
+	}
+
+	dat, marshalErr := json.Marshal(jsonChirp)
 	if marshalErr != nil {
 		log.Printf("Error marshaling JSON: %v", marshalErr)
 		w.WriteHeader(http.StatusInternalServerError)
@@ -163,7 +184,7 @@ func handleValidation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(http.StatusCreated)
 	w.Write(dat)
 }
 
@@ -223,14 +244,87 @@ func (cfg *apiConfig) handleUserCreation(w http.ResponseWriter, r *http.Request)
 	w.Write(dat)
 }
 
+func (cfg *apiConfig) handleGetChirps(w http.ResponseWriter, r *http.Request) {
+	chirps, err := cfg.db.GetAllChirps(r.Context())
+	if err != nil {
+		log.Printf("Error getting chirps: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	var gotChirps []Chirp
+	for _, chirp := range chirps {
+		gotChirps = append(gotChirps, Chirp{
+			ID:        chirp.ID,
+			CreatedAt: chirp.CreatedAt,
+			UpdatedAt: chirp.UpdatedAt,
+			Body:      chirp.Body,
+			UserID:    chirp.UserID,
+		})
+	}
+
+	dat, marshalErr := json.Marshal(gotChirps)
+	if marshalErr != nil {
+		log.Printf("Error marshaling JSON: %v", marshalErr)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	// fmt.Println(string(dat))
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write(dat)
+}
+
+func (cfg *apiConfig) handleGetChirpByID(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	id, err := uuid.Parse(idStr)
+	if err != nil {
+		log.Printf("Invalid chirp ID: %v", err)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	chirp, err := cfg.db.GetChirpByID(r.Context(), id)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		log.Printf("Error getting chirp by ID: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	gotChirp := Chirp{
+		ID:        chirp.ID,
+		CreatedAt: chirp.CreatedAt,
+		UpdatedAt: chirp.UpdatedAt,
+		Body:      chirp.Body,
+		UserID:    chirp.UserID,
+	}
+
+	dat, marshalErr := json.Marshal(gotChirp)
+	if marshalErr != nil {
+		log.Printf("Error marshaling JSON: %v", marshalErr)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write(dat)
+}
+
 func main() {
 	godotenv.Load()
 
 	dbURL := os.Getenv("DB_URL")
 	platform := os.Getenv("PLATFORM")
 
-	log.Printf("Attempting connection to DB: %s", dbURL)
-	log.Printf("Running on platform: %s", platform)
+	// log.Printf("Attempting connection to DB: %s", dbURL)
+	// log.Printf("Running on platform: %s", platform)
 
 	db, dbErr := sql.Open("postgres", dbURL)
 	if dbErr != nil {
@@ -269,9 +363,13 @@ func main() {
 	mux.HandleFunc("GET /admin/metrics", apiCfg.handlerGetMetrics)
 	mux.HandleFunc("POST /admin/reset", apiCfg.handlerReset)
 
-	mux.HandleFunc("POST /api/chirps", handleValidation) // TODO: rename this to handleChirpCreation or something like that
+	mux.HandleFunc("POST /api/chirps", apiCfg.handleValidation)
 
 	mux.HandleFunc("POST /api/users", apiCfg.handleUserCreation)
+
+	mux.HandleFunc("GET /api/chirps", apiCfg.handleGetChirps)
+
+	mux.HandleFunc("GET /api/chirps/{id}", apiCfg.handleGetChirpByID)
 
 	s := http.Server{
 		Addr:    "0.0.0.0:8080",
