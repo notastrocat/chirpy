@@ -15,7 +15,9 @@ import (
 	_ "github.com/lib/pq"
 
 	"database/sql"
+
 	"chirpy/internal/database"
+	"chirpy/internal/auth"
 )
 
 type apiConfig struct {
@@ -190,7 +192,8 @@ func (cfg *apiConfig) handleValidation(w http.ResponseWriter, r *http.Request) {
 
 func (cfg *apiConfig) handleUserCreation(w http.ResponseWriter, r *http.Request) {
 	type reqParameters struct {
-		Email string `json:"email"`
+		Email    string `json:"email"`
+		Password string `json:"password"`
 	}
 	type resParameters struct {
 		Error string `json:"error,omitempty"`
@@ -218,7 +221,17 @@ func (cfg *apiConfig) handleUserCreation(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	user, err := cfg.db.CreateUser(r.Context(), reqParams.Email)
+	hashedPassword, err := auth.HashPassword(reqParams.Password)
+	if err != nil {
+		log.Printf("Error hashing password: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	user, err := cfg.db.CreateUser(r.Context(), database.CreateUserParams{
+		Email:          reqParams.Email,
+		HashedPassword: hashedPassword,
+	})
 	if err != nil {
 		log.Printf("Error creating user: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
@@ -317,6 +330,83 @@ func (cfg *apiConfig) handleGetChirpByID(w http.ResponseWriter, r *http.Request)
 	w.Write(dat)
 }
 
+func (cfg *apiConfig) handleUserLogin(w http.ResponseWriter, r *http.Request) {
+	type reqParameters struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	type resParameters struct {
+		Error string `json:"error,omitempty"`
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	reqParams := reqParameters{}
+	err := decoder.Decode(&reqParams)
+	if err != nil {
+		log.Printf("Error decoding reqParams: %v", err)
+		resParams := resParameters{
+			Error: "Something went wrong",
+		}
+
+		dat, marshalErr := json.Marshal(resParams)
+		if marshalErr != nil {
+			log.Printf("Error marshaling JSON: %v", marshalErr)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write(dat)
+		return
+	}
+
+	// hashedPassword, err := auth.HashPassword(reqParams.Password)
+	// if err != nil {
+	// 	log.Printf("Error hashing password: %v", err)
+	// 	w.WriteHeader(http.StatusInternalServerError)
+	// 	return
+	// }
+
+	user, err := cfg.db.GetUserByEmail(r.Context(), reqParams.Email)
+	if err != nil {
+		log.Printf("Error getting user by email: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	issok, err := auth.CheckPasswordHash(reqParams.Password, user.HashedPassword)
+	if err != nil {
+		log.Printf("Error comparing password and hash: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	if !issok {
+		log.Printf("Invalid password for email: %s", reqParams.Email)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	gotUser := User{
+		ID:        user.ID,
+		CreatedAt: user.CreatedAt,
+		UpdatedAt: user.UpdatedAt,
+		Email:     user.Email,
+	}
+
+	dat, marshalErr := json.Marshal(gotUser)
+	if marshalErr != nil {
+		log.Printf("Error marshaling JSON: %v", marshalErr)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write(dat)
+}
+
 func main() {
 	godotenv.Load()
 
@@ -366,6 +456,8 @@ func main() {
 	mux.HandleFunc("POST /api/chirps", apiCfg.handleValidation)
 
 	mux.HandleFunc("POST /api/users", apiCfg.handleUserCreation)
+
+	mux.HandleFunc("POST /api/login", apiCfg.handleUserLogin)
 
 	mux.HandleFunc("GET /api/chirps", apiCfg.handleGetChirps)
 
