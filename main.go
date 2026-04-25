@@ -10,20 +10,21 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/joho/godotenv"
 	"github.com/google/uuid"
+	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
 
 	"database/sql"
 
-	"chirpy/internal/database"
 	"chirpy/internal/auth"
+	"chirpy/internal/database"
 )
 
 type apiConfig struct {
 	fileServerHits atomic.Int32
 	platform       string
 	db             *database.Queries
+	jwtSecret      string
 }
 
 type User struct {
@@ -31,6 +32,7 @@ type User struct {
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	Email     string    `json:"email"`
+	Token	  string	`json:"token"`
 }
 
 type Chirp struct {
@@ -92,17 +94,35 @@ func (cfg *apiConfig) handlerReset(w http.ResponseWriter, r *http.Request) {
 func (cfg *apiConfig) handleValidation(w http.ResponseWriter, r *http.Request) {
 	type reqParameters struct {
 		Body   string    `json:"body"`
-		UserID uuid.UUID `json:"user_id"`
+		// UserID uuid.UUID `json:"user_id"`
 	}
 
 	type resParameters struct {
 		// CleanedBody string `json:"cleaned_body,omitempty"`
-		Error       string `json:"error,omitempty"`
+		Error string `json:"error,omitempty"`
+	}
+
+	token, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		log.Println(err)
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	userUUID, err := auth.ValidateJWT(token, cfg.jwtSecret)
+	if err != nil {
+		log.Println(err)
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		return
 	}
 
 	decoder := json.NewDecoder(r.Body)
 	reqParams := reqParameters{}
-	err := decoder.Decode(&reqParams)
+	err = decoder.Decode(&reqParams)
 	if err != nil {
 		log.Printf("Error decoding reqParams: %v", err)
 		resParams := resParameters{
@@ -162,7 +182,7 @@ func (cfg *apiConfig) handleValidation(w http.ResponseWriter, r *http.Request) {
 
 	createdChirp, err := cfg.db.CreateChirp(r.Context(), database.CreateChirpParams{
 		Body:   cleanedChirp,
-		UserID: reqParams.UserID,
+		UserID: userUUID,
 	})
 	if err != nil {
 		log.Printf("Error creating chirp: %v", err)
@@ -332,8 +352,9 @@ func (cfg *apiConfig) handleGetChirpByID(w http.ResponseWriter, r *http.Request)
 
 func (cfg *apiConfig) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	type reqParameters struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
+		Email            string `json:"email"`
+		Password         string `json:"password"`
+		ExpiresInSeconds int   `json:"expires_in_seconds,omitempty"`
 	}
 	type resParameters struct {
 		Error string `json:"error,omitempty"`
@@ -360,13 +381,6 @@ func (cfg *apiConfig) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		w.Write(dat)
 		return
 	}
-
-	// hashedPassword, err := auth.HashPassword(reqParams.Password)
-	// if err != nil {
-	// 	log.Printf("Error hashing password: %v", err)
-	// 	w.WriteHeader(http.StatusInternalServerError)
-	// 	return
-	// }
 
 	user, err := cfg.db.GetUserByEmail(r.Context(), reqParams.Email)
 	if err != nil {
@@ -395,6 +409,22 @@ func (cfg *apiConfig) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		Email:     user.Email,
 	}
 
+	var expiresIn time.Duration
+	if reqParams.ExpiresInSeconds != 0 {
+		expiresIn = time.Duration(reqParams.ExpiresInSeconds) * time.Second
+	} else {
+		expiresIn = 3600 * time.Second // default to 1 hour
+	}
+
+	createdJWT, err := auth.MakeJWT(gotUser.ID, cfg.jwtSecret, expiresIn)
+	if err != nil {
+		log.Printf("Error creating JWT: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	gotUser.Token = createdJWT
+
 	dat, marshalErr := json.Marshal(gotUser)
 	if marshalErr != nil {
 		log.Printf("Error marshaling JSON: %v", marshalErr)
@@ -412,6 +442,7 @@ func main() {
 
 	dbURL := os.Getenv("DB_URL")
 	platform := os.Getenv("PLATFORM")
+	jwt := os.Getenv("JWT_SECRET")
 
 	// log.Printf("Attempting connection to DB: %s", dbURL)
 	// log.Printf("Running on platform: %s", platform)
@@ -427,6 +458,7 @@ func main() {
 		db:             dbQueries,
 		fileServerHits: atomic.Int32{},
 		platform:       platform,
+		jwtSecret:      jwt,
 	}
 
 	mux := http.NewServeMux()
