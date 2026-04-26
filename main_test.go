@@ -195,11 +195,19 @@ func TestApiConfigHandlerResetDev(t *testing.T) {
 
 // TestApiConfigHandleValidationTooLong tests chirp validation with too long body
 func TestApiConfigHandleValidationTooLong(t *testing.T) {
-	db, _, _ := sqlmock.New()
+	db, mock, _ := sqlmock.New()
 	defer db.Close()
 
 	tokenSecret := "test-secret-key"
 	userID := uuid.New()
+	now := time.Now().UTC()
+
+	// Mock GetUserByID
+	userRows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password", "is_chirpy_red"}).
+		AddRow(userID, now, now, "test@example.com", "hashed_pwd", false)
+	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password, is_chirpy_red FROM users").
+		WithArgs(userID).
+		WillReturnRows(userRows)
 
 	queries := database.New(db)
 	cfg := &apiConfig{
@@ -249,6 +257,13 @@ func TestApiConfigHandleValidationBadWords(t *testing.T) {
 	userID := uuid.New()
 	chirpID := uuid.New()
 	now := time.Now().UTC()
+
+	// Mock GetUserByID
+	userRows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password", "is_chirpy_red"}).
+		AddRow(userID, now, now, "test@example.com", "hashed_pwd", false)
+	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password, is_chirpy_red FROM users").
+		WithArgs(userID).
+		WillReturnRows(userRows)
 
 	rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "body", "user_id"}).
 		AddRow(chirpID, now, now, "This is a **** chirp", userID)
@@ -305,9 +320,17 @@ func TestApiConfigHandleValidationAllBadWords(t *testing.T) {
 		tokenSecret := "test-secret-key"
 		userID := uuid.New()
 		chirpID := uuid.New()
+		now := time.Now().UTC()
+
+		// Mock GetUserByID
+		userRows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password", "is_chirpy_red"}).
+			AddRow(userID, now, now, "test@example.com", "hashed_pwd", false)
+		mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password, is_chirpy_red FROM users").
+			WithArgs(userID).
+			WillReturnRows(userRows)
 
 		rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "body", "user_id"}).
-			AddRow(chirpID, time.Now(), time.Now(), "This is a **** word", userID)
+			AddRow(chirpID, now, now, "This is a **** word", userID)
 
 		mock.ExpectQuery("INSERT INTO chirps").
 			WillReturnRows(rows)
@@ -348,11 +371,19 @@ func TestApiConfigHandleValidationAllBadWords(t *testing.T) {
 
 // TestApiConfigHandleValidationInvalidJSON tests validation with invalid JSON
 func TestApiConfigHandleValidationInvalidJSON(t *testing.T) {
-	db, _, _ := sqlmock.New()
+	db, mock, _ := sqlmock.New()
 	defer db.Close()
 
 	tokenSecret := "test-secret-key"
 	userID := uuid.New()
+	now := time.Now().UTC()
+
+	// Mock GetUserByID
+	userRows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password", "is_chirpy_red"}).
+		AddRow(userID, now, now, "test@example.com", "hashed_pwd", false)
+	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password, is_chirpy_red FROM users").
+		WithArgs(userID).
+		WillReturnRows(userRows)
 
 	queries := database.New(db)
 	cfg := &apiConfig{
@@ -558,9 +589,9 @@ func TestHandleUserLoginSuccess(t *testing.T) {
 	now := time.Now().UTC()
 
 	// Mock GetUserByEmail
-	rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password"}).
-		AddRow(userID, now, now, email, hashedPassword)
-	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password FROM users").
+	rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password", "is_chirpy_red"}).
+		AddRow(userID, now, now, email, hashedPassword, false)
+	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password, is_chirpy_red FROM users").
 		WithArgs(email).
 		WillReturnRows(rows)
 
@@ -625,9 +656,9 @@ func TestHandleUserLoginInvalidPassword(t *testing.T) {
 	hashedPassword, _ := auth.HashPassword(password)
 	now := time.Now().UTC()
 
-	rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password"}).
-		AddRow(userID, now, now, email, hashedPassword)
-	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password FROM users").
+	rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password", "is_chirpy_red"}).
+		AddRow(userID, now, now, email, hashedPassword, false)
+	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password, is_chirpy_red FROM users").
 		WithArgs(email).
 		WillReturnRows(rows)
 
@@ -708,8 +739,8 @@ func TestHandleRefreshExpiredToken(t *testing.T) {
 	now := time.Now().UTC()
 
 	// Mock GetRefreshTokenByToken with expired token
-	rows := sqlmock.NewRows([]string{"token", "created_at", "updated_at", "user_id", "expires_at", "revoked_at"}).
-		AddRow(refreshToken, now, now, userID, time.Now().Add(-1*time.Hour), nil)
+	rows := sqlmock.NewRows([]string{"token", "user_id", "created_at", "updated_at", "expires_at", "revoked_at"}).
+		AddRow(refreshToken, userID, now, now, time.Now().Add(-1*time.Hour), nil)
 	mock.ExpectQuery("SELECT").
 		WithArgs(refreshToken).
 		WillReturnRows(rows)

@@ -86,8 +86,8 @@ func TestCreateUserSuccess(t *testing.T) {
 	userID := uuid.New()
 	now := time.Now().UTC()
 
-	rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password"}).
-		AddRow(userID, now, now, email, hashedPassword)
+	rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password", "is_chirpy_red"}).
+		AddRow(userID, now, now, email, hashedPassword, false)
 
 	mock.ExpectQuery("INSERT INTO users").
 		WithArgs(email, hashedPassword).
@@ -133,10 +133,10 @@ func TestGetUserByEmailSuccess(t *testing.T) {
 	now := time.Now().UTC()
 	hashedPassword := "hashed_pwd"
 
-	rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password"}).
-		AddRow(userID, now, now, email, hashedPassword)
+	rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password", "is_chirpy_red"}).
+		AddRow(userID, now, now, email, hashedPassword, false)
 
-	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password FROM users").
+	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password, is_chirpy_red FROM users").
 		WithArgs(email).
 		WillReturnRows(rows)
 
@@ -170,7 +170,7 @@ func TestGetUserByEmailNotFound(t *testing.T) {
 
 	email := "nonexistent@example.com"
 
-	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password FROM users").
+	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password, is_chirpy_red FROM users").
 		WithArgs(email).
 		WillReturnError(sql.ErrNoRows)
 
@@ -283,6 +283,7 @@ func TestUserModelFields(t *testing.T) {
 		UpdatedAt:      time.Now(),
 		Email:          "test@example.com",
 		HashedPassword: "hash123",
+		IsChirpyRed:    false,
 	}
 
 	if user.ID == uuid.Nil {

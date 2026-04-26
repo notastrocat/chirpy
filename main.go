@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -25,15 +26,17 @@ type apiConfig struct {
 	platform       string
 	db             *database.Queries
 	jwtSecret      string
+	polkaKey	   string
 }
 
 type User struct {
-	ID            uuid.UUID `json:"id"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
-	Email         string    `json:"email"`
-	Token	      string	`json:"token"`
-	RefreshToken  string    `json:"refresh_token"`
+	ID           uuid.UUID `json:"id"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	Email        string    `json:"email"`
+	IsChirpyRed  bool      `json:"is_chirpy_red"`
+	Token        string    `json:"token"`
+	RefreshToken string    `json:"refresh_token"`
 }
 
 type Chirp struct {
@@ -94,7 +97,7 @@ func (cfg *apiConfig) handlerReset(w http.ResponseWriter, r *http.Request) {
 
 func (cfg *apiConfig) handleValidation(w http.ResponseWriter, r *http.Request) {
 	type reqParameters struct {
-		Body   string    `json:"body"`
+		Body string `json:"body"`
 		// UserID uuid.UUID `json:"user_id"`
 	}
 
@@ -274,10 +277,11 @@ func (cfg *apiConfig) handleUserCreation(w http.ResponseWriter, r *http.Request)
 	}
 
 	createdUser := User{
-		ID:        user.ID,
-		CreatedAt: user.CreatedAt,
-		UpdatedAt: user.UpdatedAt,
-		Email:     user.Email,
+		ID:          user.ID,
+		CreatedAt:   user.CreatedAt,
+		UpdatedAt:   user.UpdatedAt,
+		Email:       user.Email,
+		IsChirpyRed: user.IsChirpyRed,
 	}
 
 	dat, marshalErr := json.Marshal(createdUser)
@@ -293,11 +297,35 @@ func (cfg *apiConfig) handleUserCreation(w http.ResponseWriter, r *http.Request)
 }
 
 func (cfg *apiConfig) handleGetChirps(w http.ResponseWriter, r *http.Request) {
-	chirps, err := cfg.db.GetAllChirps(r.Context())
-	if err != nil {
-		log.Printf("Error getting chirps: %v", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		return
+	var chirps []database.Chirp
+	var err error
+
+	authorID := r.URL.Query().Get("author_id")
+	if authorID != "" {
+		chirps, err = cfg.db.GetAllChirpsForUser(r.Context(), uuid.MustParse(authorID))
+		if err != nil {
+			log.Printf("Error getting chirps: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+	} else {
+		chirps, err = cfg.db.GetAllChirps(r.Context())
+		if err != nil {
+			log.Printf("Error getting chirps: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+	}
+
+	sortOrder := r.URL.Query().Get("sort")
+	if sortOrder == "desc" {
+		slices.SortFunc(chirps, func(a, b database.Chirp) int {
+			return b.CreatedAt.Compare(a.CreatedAt)
+		})
+	} else {
+		slices.SortFunc(chirps, func(a, b database.Chirp) int {
+			return a.CreatedAt.Compare(b.CreatedAt)
+		})
 	}
 
 	var gotChirps []Chirp
@@ -367,8 +395,8 @@ func (cfg *apiConfig) handleGetChirpByID(w http.ResponseWriter, r *http.Request)
 
 func (cfg *apiConfig) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	type reqParameters struct {
-		Email            string `json:"email"`
-		Password         string `json:"password"`
+		Email    string `json:"email"`
+		Password string `json:"password"`
 	}
 	type resParameters struct {
 		Error string `json:"error,omitempty"`
@@ -422,10 +450,11 @@ func (cfg *apiConfig) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	gotUser := User{
-		ID:        user.ID,
-		CreatedAt: user.CreatedAt,
-		UpdatedAt: user.UpdatedAt,
-		Email:     user.Email,
+		ID:          user.ID,
+		CreatedAt:   user.CreatedAt,
+		UpdatedAt:   user.UpdatedAt,
+		Email:       user.Email,
+		IsChirpyRed: user.IsChirpyRed,
 	}
 
 	expiresIn := 3600 * time.Second // default to 1 hour
@@ -626,10 +655,11 @@ func (cfg *apiConfig) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jsonUser := User{
-		ID:        updatedUser.ID,
-		CreatedAt: updatedUser.CreatedAt,
-		UpdatedAt: updatedUser.UpdatedAt,
-		Email:     updatedUser.Email,
+		ID:          updatedUser.ID,
+		CreatedAt:   updatedUser.CreatedAt,
+		UpdatedAt:   updatedUser.UpdatedAt,
+		Email:       updatedUser.Email,
+		IsChirpyRed: updatedUser.IsChirpyRed,
 	}
 
 	dat, marshalErr := json.Marshal(jsonUser)
@@ -698,12 +728,77 @@ func (cfg *apiConfig) handleDeleteChirp(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (cfg *apiConfig) handleMembershipUpdate(w http.ResponseWriter, r *http.Request) {
+	type reqParameters struct {
+		Event string `json:"event"`
+		Data  struct {
+			UserID string `json:"user_id"`
+		} `json:"data"`
+	}
+
+	reqPolkaKey, err := auth.GetAPIKey(r.Header)
+	if err != nil {
+		log.Printf("Error getting API key: %v", err)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	if reqPolkaKey != cfg.polkaKey {
+		log.Printf("Invalid API key")
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	reqParams := reqParameters{}
+	err = decoder.Decode(&reqParams)
+	if err != nil {
+		log.Printf("Error decoding reqParams: %v", err)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	if reqParams.Event != "user.upgraded" {
+		log.Printf("Received unsupported event type: %s", reqParams.Event)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	userID, err := uuid.Parse(reqParams.Data.UserID)
+	if err != nil {
+		log.Printf("Invalid user ID in webhook payload: %v", err)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	_, err = cfg.db.GetUserByID(r.Context(), userID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			log.Printf("User not found for ID in webhook payload: %s", userID)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		log.Printf("Error getting user by ID from webhook payload: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	err = cfg.db.UpdateMembershipByID(r.Context(), userID)
+	if err != nil {
+		log.Printf("Error updating user membership in DB: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func main() {
 	godotenv.Load()
 
 	dbURL := os.Getenv("DB_URL")
 	platform := os.Getenv("PLATFORM")
 	jwt := os.Getenv("JWT_SECRET")
+	polkaSecret := os.Getenv("POLKA_KEY")
 
 	// log.Printf("Attempting connection to DB: %s", dbURL)
 	// log.Printf("Running on platform: %s", platform)
@@ -720,6 +815,7 @@ func main() {
 		fileServerHits: atomic.Int32{},
 		platform:       platform,
 		jwtSecret:      jwt,
+		polkaKey:       polkaSecret,
 	}
 
 	mux := http.NewServeMux()
@@ -764,6 +860,8 @@ func main() {
 	mux.HandleFunc("PUT /api/users", apiCfg.handleUpdateUser)
 
 	mux.HandleFunc("DELETE /api/chirps/{chirpID}", apiCfg.handleDeleteChirp)
+
+	mux.HandleFunc("POST /api/polka/webhooks", apiCfg.handleMembershipUpdate)
 
 	s := http.Server{
 		Addr:    "0.0.0.0:8080",
