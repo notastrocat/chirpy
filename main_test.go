@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"chirpy/internal/auth"
 	"chirpy/internal/database"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -196,11 +198,18 @@ func TestApiConfigHandleValidationTooLong(t *testing.T) {
 	db, _, _ := sqlmock.New()
 	defer db.Close()
 
+	tokenSecret := "test-secret-key"
+	userID := uuid.New()
+
 	queries := database.New(db)
 	cfg := &apiConfig{
-		platform: "dev",
-		db:       queries,
+		platform:  "dev",
+		db:        queries,
+		jwtSecret: tokenSecret,
 	}
+
+	// Create a valid JWT token
+	token, _ := auth.MakeJWT(userID, tokenSecret, 1*time.Hour)
 
 	// Create a chirp body longer than 140 characters
 	longBody := ""
@@ -209,12 +218,12 @@ func TestApiConfigHandleValidationTooLong(t *testing.T) {
 	}
 
 	reqBody := map[string]interface{}{
-		"body":    longBody,
-		"user_id": uuid.New(),
+		"body": longBody,
 	}
 
 	body, _ := json.Marshal(reqBody)
 	req := httptest.NewRequest("POST", "/api/chirps", bytes.NewReader(body))
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
 	w := httptest.NewRecorder()
 
 	cfg.handleValidation(w, req)
@@ -236,6 +245,7 @@ func TestApiConfigHandleValidationBadWords(t *testing.T) {
 	db, mock, _ := sqlmock.New()
 	defer db.Close()
 
+	tokenSecret := "test-secret-key"
 	userID := uuid.New()
 	chirpID := uuid.New()
 	now := time.Now().UTC()
@@ -249,17 +259,21 @@ func TestApiConfigHandleValidationBadWords(t *testing.T) {
 
 	queries := database.New(db)
 	cfg := &apiConfig{
-		platform: "dev",
-		db:       queries,
+		platform:  "dev",
+		db:        queries,
+		jwtSecret: tokenSecret,
 	}
 
+	// Create a valid JWT token
+	token, _ := auth.MakeJWT(userID, tokenSecret, 1*time.Hour)
+
 	reqBody := map[string]interface{}{
-		"body":    "This is a kerfuffle chirp",
-		"user_id": userID,
+		"body": "This is a kerfuffle chirp",
 	}
 
 	body, _ := json.Marshal(reqBody)
 	req := httptest.NewRequest("POST", "/api/chirps", bytes.NewReader(body))
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
 	w := httptest.NewRecorder()
 
 	cfg.handleValidation(w, req)
@@ -288,6 +302,7 @@ func TestApiConfigHandleValidationAllBadWords(t *testing.T) {
 		db, mock, _ := sqlmock.New()
 		defer db.Close()
 
+		tokenSecret := "test-secret-key"
 		userID := uuid.New()
 		chirpID := uuid.New()
 
@@ -299,17 +314,21 @@ func TestApiConfigHandleValidationAllBadWords(t *testing.T) {
 
 		queries := database.New(db)
 		cfg := &apiConfig{
-			platform: "dev",
-			db:       queries,
+			platform:  "dev",
+			db:        queries,
+			jwtSecret: tokenSecret,
 		}
 
+		// Create a valid JWT token
+		token, _ := auth.MakeJWT(userID, tokenSecret, 1*time.Hour)
+
 		reqBody := map[string]interface{}{
-			"body":    "This is a " + badWord + " word",
-			"user_id": userID,
+			"body": "This is a " + badWord + " word",
 		}
 
 		body, _ := json.Marshal(reqBody)
 		req := httptest.NewRequest("POST", "/api/chirps", bytes.NewReader(body))
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
 		w := httptest.NewRecorder()
 
 		cfg.handleValidation(w, req)
@@ -332,13 +351,21 @@ func TestApiConfigHandleValidationInvalidJSON(t *testing.T) {
 	db, _, _ := sqlmock.New()
 	defer db.Close()
 
+	tokenSecret := "test-secret-key"
+	userID := uuid.New()
+
 	queries := database.New(db)
 	cfg := &apiConfig{
-		platform: "dev",
-		db:       queries,
+		platform:  "dev",
+		db:        queries,
+		jwtSecret: tokenSecret,
 	}
 
+	// Create a valid JWT token
+	token, _ := auth.MakeJWT(userID, tokenSecret, 1*time.Hour)
+
 	req := httptest.NewRequest("POST", "/api/chirps", bytes.NewReader([]byte("invalid json")))
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
 	w := httptest.NewRecorder()
 
 	cfg.handleValidation(w, req)
@@ -452,12 +479,16 @@ func TestChirpStructMarshaling(t *testing.T) {
 func TestUserStructMarshaling(t *testing.T) {
 	userID := uuid.New()
 	now := time.Now()
+	jwtToken := "test.jwt.token"
+	refreshToken := "test-refresh-token"
 
 	user := User{
-		ID:        userID,
-		CreatedAt: now,
-		UpdatedAt: now,
-		Email:     "test@example.com",
+		ID:           userID,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+		Email:        "test@example.com",
+		Token:        jwtToken,
+		RefreshToken: refreshToken,
 	}
 
 	data, err := json.Marshal(user)
@@ -477,6 +508,14 @@ func TestUserStructMarshaling(t *testing.T) {
 
 	if unmarshaled.Email != "test@example.com" {
 		t.Errorf("expected Email 'test@example.com', got %s", unmarshaled.Email)
+	}
+
+	if unmarshaled.Token != jwtToken {
+		t.Errorf("expected Token %q, got %q", jwtToken, unmarshaled.Token)
+	}
+
+	if unmarshaled.RefreshToken != refreshToken {
+		t.Errorf("expected RefreshToken %q, got %q", refreshToken, unmarshaled.RefreshToken)
 	}
 }
 
@@ -504,6 +543,270 @@ func TestApiConfigStruct(t *testing.T) {
 	}
 
 	db.Close()
+}
+
+// TestHandleUserLoginSuccess tests successful user login with JWT and refresh token
+func TestHandleUserLoginSuccess(t *testing.T) {
+	db, mock, _ := sqlmock.New()
+	defer db.Close()
+
+	email := "test@example.com"
+	password := "password123"
+	userID := uuid.New()
+	jwtSecret := "test-secret"
+	hashedPassword, _ := auth.HashPassword(password)
+	now := time.Now().UTC()
+
+	// Mock GetUserByEmail
+	rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password"}).
+		AddRow(userID, now, now, email, hashedPassword)
+	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password FROM users").
+		WithArgs(email).
+		WillReturnRows(rows)
+
+	// Mock CreateRefreshToken - accept any arguments since refresh token is randomly generated
+	// Return a mock refresh token with any value
+	mockRefreshToken := "mock-refresh-token-value"
+	mockExpiresAt := now.Add(60 * 24 * time.Hour)
+	tokenRows := sqlmock.NewRows([]string{"token", "user_id", "created_at", "updated_at", "expires_at", "revoked_at"}).
+		AddRow(mockRefreshToken, userID, now, now, mockExpiresAt, nil)
+	mock.ExpectQuery("INSERT INTO refresh_tokens").
+		WithArgs(sqlmock.AnyArg(), userID, sqlmock.AnyArg()).
+		WillReturnRows(tokenRows)
+
+	queries := database.New(db)
+	cfg := &apiConfig{
+		platform:  "dev",
+		db:        queries,
+		jwtSecret: jwtSecret,
+	}
+
+	reqBody := map[string]interface{}{
+		"email":    email,
+		"password": password,
+	}
+
+	body, _ := json.Marshal(reqBody)
+	req := httptest.NewRequest("POST", "/api/login", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+
+	cfg.handleUserLogin(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("expected status OK, got %d", w.Code)
+	}
+
+	var response User
+	json.Unmarshal(w.Body.Bytes(), &response)
+
+	if response.Email != email {
+		t.Errorf("expected email %q, got %q", email, response.Email)
+	}
+
+	if response.Token == "" {
+		t.Error("expected non-empty JWT token")
+	}
+
+	if response.RefreshToken == "" {
+		t.Error("expected non-empty refresh token")
+	}
+}
+
+// TestHandleUserLoginInvalidPassword tests login with wrong password
+func TestHandleUserLoginInvalidPassword(t *testing.T) {
+	db, mock, _ := sqlmock.New()
+	defer db.Close()
+
+	email := "test@example.com"
+	password := "password123"
+	wrongPassword := "wrongpassword"
+	userID := uuid.New()
+	jwtSecret := "test-secret"
+	hashedPassword, _ := auth.HashPassword(password)
+	now := time.Now().UTC()
+
+	rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "email", "hashed_password"}).
+		AddRow(userID, now, now, email, hashedPassword)
+	mock.ExpectQuery("SELECT id, created_at, updated_at, email, hashed_password FROM users").
+		WithArgs(email).
+		WillReturnRows(rows)
+
+	queries := database.New(db)
+	cfg := &apiConfig{
+		platform:  "dev",
+		db:        queries,
+		jwtSecret: jwtSecret,
+	}
+
+	reqBody := map[string]interface{}{
+		"email":    email,
+		"password": wrongPassword,
+	}
+
+	body, _ := json.Marshal(reqBody)
+	req := httptest.NewRequest("POST", "/api/login", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+
+	cfg.handleUserLogin(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("expected status Unauthorized, got %d", w.Code)
+	}
+}
+
+// TestHandleRefreshSuccess tests successful token refresh
+func TestHandleRefreshSuccess(t *testing.T) {
+	db, mock, _ := sqlmock.New()
+	defer db.Close()
+
+	jwtSecret := "test-secret"
+	userID := uuid.New()
+	refreshToken := auth.MakeRefreshToken()
+	now := time.Now().UTC()
+	expiresAt := now.Add(60 * 24 * time.Hour)
+
+	// Mock GetRefreshTokenByToken
+	rows := sqlmock.NewRows([]string{"token", "user_id", "created_at", "updated_at", "expires_at", "revoked_at"}).
+		AddRow(refreshToken, userID, now, now, expiresAt, nil)
+	mock.ExpectQuery("SELECT token, user_id, created_at, updated_at, expires_at, revoked_at FROM refresh_tokens").
+		WithArgs(refreshToken).
+		WillReturnRows(rows)
+
+	queries := database.New(db)
+	cfg := &apiConfig{
+		platform:  "dev",
+		db:        queries,
+		jwtSecret: jwtSecret,
+	}
+
+	req := httptest.NewRequest("POST", "/api/refresh", nil)
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", refreshToken))
+	w := httptest.NewRecorder()
+
+	cfg.handleRefresh(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("expected status OK, got %d", w.Code)
+	}
+
+	var response map[string]string
+	json.Unmarshal(w.Body.Bytes(), &response)
+
+	if response["token"] == "" {
+		t.Error("expected non-empty JWT token")
+	}
+}
+
+// TestHandleRefreshExpiredToken tests refresh with expired token
+func TestHandleRefreshExpiredToken(t *testing.T) {
+	db, mock, _ := sqlmock.New()
+	defer db.Close()
+
+	jwtSecret := "test-secret"
+	userID := uuid.New()
+	refreshToken := auth.MakeRefreshToken()
+	now := time.Now().UTC()
+
+	// Mock GetRefreshTokenByToken with expired token
+	rows := sqlmock.NewRows([]string{"token", "created_at", "updated_at", "user_id", "expires_at", "revoked_at"}).
+		AddRow(refreshToken, now, now, userID, time.Now().Add(-1*time.Hour), nil)
+	mock.ExpectQuery("SELECT").
+		WithArgs(refreshToken).
+		WillReturnRows(rows)
+
+	queries := database.New(db)
+	cfg := &apiConfig{
+		platform:  "dev",
+		db:        queries,
+		jwtSecret: jwtSecret,
+	}
+
+	req := httptest.NewRequest("POST", "/api/refresh", nil)
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", refreshToken))
+	w := httptest.NewRecorder()
+
+	cfg.handleRefresh(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("expected status Unauthorized, got %d", w.Code)
+	}
+}
+
+// TestHandleRefreshMissingAuthHeader tests refresh without authorization header
+func TestHandleRefreshMissingAuthHeader(t *testing.T) {
+	db, _, _ := sqlmock.New()
+	defer db.Close()
+
+	queries := database.New(db)
+	cfg := &apiConfig{
+		platform:  "dev",
+		db:        queries,
+		jwtSecret: "test-secret",
+	}
+
+	req := httptest.NewRequest("POST", "/api/refresh", nil)
+	w := httptest.NewRecorder()
+
+	cfg.handleRefresh(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("expected status Unauthorized, got %d", w.Code)
+	}
+}
+
+// TestHandleRevocationSuccess tests successful token revocation
+func TestHandleRevocationSuccess(t *testing.T) {
+	db, mock, _ := sqlmock.New()
+	defer db.Close()
+
+	refreshToken := auth.MakeRefreshToken()
+
+	mock.ExpectExec("UPDATE refresh_tokens").
+		WithArgs(refreshToken).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	queries := database.New(db)
+	cfg := &apiConfig{
+		platform:  "dev",
+		db:        queries,
+		jwtSecret: "test-secret",
+	}
+
+	req := httptest.NewRequest("POST", "/api/revoke", nil)
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", refreshToken))
+	w := httptest.NewRecorder()
+
+	cfg.handleRevocation(w, req)
+
+	if w.Code != http.StatusNoContent {
+		t.Errorf("expected status NoContent, got %d", w.Code)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+// TestHandleRevocationMissingAuthHeader tests revocation without authorization header
+func TestHandleRevocationMissingAuthHeader(t *testing.T) {
+	db, _, _ := sqlmock.New()
+	defer db.Close()
+
+	queries := database.New(db)
+	cfg := &apiConfig{
+		platform:  "dev",
+		db:        queries,
+		jwtSecret: "test-secret",
+	}
+
+	req := httptest.NewRequest("POST", "/api/revoke", nil)
+	w := httptest.NewRecorder()
+
+	cfg.handleRevocation(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("expected status Unauthorized, got %d", w.Code)
+	}
 }
 
 // TestContextCancellation tests that handlers handle request context

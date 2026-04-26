@@ -305,3 +305,166 @@ func TestUserModelFields(t *testing.T) {
 		t.Error("expected non-zero UpdatedAt")
 	}
 }
+
+// TestCreateRefreshTokenSuccess verifies successful refresh token creation
+func TestCreateRefreshTokenSuccess(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("failed to create mock database: %v", err)
+	}
+	defer db.Close()
+
+	token := "test-refresh-token-abc123"
+	userID := uuid.New()
+	expiresAt := time.Now().Add(60 * 24 * time.Hour)
+	now := time.Now().UTC()
+
+	rows := sqlmock.NewRows([]string{"token", "user_id", "created_at", "updated_at", "expires_at", "revoked_at"}).
+		AddRow(token, userID, now, now, expiresAt, nil)
+
+	mock.ExpectQuery("INSERT INTO refresh_tokens").
+		WithArgs(token, userID, sqlmock.AnyArg()).
+		WillReturnRows(rows)
+
+	queries := New(db)
+	refreshToken, err := queries.CreateRefreshToken(context.Background(), CreateRefreshTokenParams{
+		Token:     token,
+		UserID:    userID,
+		ExpiresAt: expiresAt,
+	})
+
+	if err != nil {
+		t.Fatalf("CreateRefreshToken failed: %v", err)
+	}
+
+	if refreshToken.Token != token {
+		t.Errorf("expected token %q, got %q", token, refreshToken.Token)
+	}
+
+	if refreshToken.UserID != userID {
+		t.Errorf("expected userID %v, got %v", userID, refreshToken.UserID)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+// TestGetRefreshTokenByTokenSuccess verifies successful refresh token retrieval
+func TestGetRefreshTokenByTokenSuccess(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("failed to create mock database: %v", err)
+	}
+	defer db.Close()
+
+	token := "test-refresh-token"
+	userID := uuid.New()
+	now := time.Now().UTC()
+	expiresAt := now.Add(60 * 24 * time.Hour)
+
+	rows := sqlmock.NewRows([]string{"token", "user_id", "created_at", "updated_at", "expires_at", "revoked_at"}).
+		AddRow(token, userID, now, now, expiresAt, nil)
+
+	mock.ExpectQuery("SELECT token, user_id, created_at, updated_at, expires_at, revoked_at FROM refresh_tokens").
+		WithArgs(token).
+		WillReturnRows(rows)
+
+	queries := New(db)
+	refreshToken, err := queries.GetRefreshTokenByToken(context.Background(), token)
+
+	if err != nil {
+		t.Fatalf("GetRefreshTokenByToken failed: %v", err)
+	}
+
+	if refreshToken.Token != token {
+		t.Errorf("expected token %q, got %q", token, refreshToken.Token)
+	}
+
+	if refreshToken.UserID != userID {
+		t.Errorf("expected userID %v, got %v", userID, refreshToken.UserID)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+// TestGetRefreshTokenByTokenNotFound verifies error when token not found
+func TestGetRefreshTokenByTokenNotFound(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("failed to create mock database: %v", err)
+	}
+	defer db.Close()
+
+	token := "non-existent-token"
+
+	mock.ExpectQuery("SELECT token, user_id, created_at, updated_at, expires_at, revoked_at FROM refresh_tokens").
+		WithArgs(token).
+		WillReturnError(sql.ErrNoRows)
+
+	queries := New(db)
+	_, err = queries.GetRefreshTokenByToken(context.Background(), token)
+
+	if !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("expected sql.ErrNoRows, got %v", err)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+// TestRevokeRefreshTokenSuccess verifies successful token revocation
+func TestRevokeRefreshTokenSuccess(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("failed to create mock database: %v", err)
+	}
+	defer db.Close()
+
+	token := "test-refresh-token"
+
+	mock.ExpectExec("UPDATE refresh_tokens").
+		WithArgs(token).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	queries := New(db)
+	err = queries.RevokeRefreshToken(context.Background(), token)
+
+	if err != nil {
+		t.Fatalf("RevokeRefreshToken failed: %v", err)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+// TestRevokeRefreshTokenDBError verifies error handling during revocation
+func TestRevokeRefreshTokenDBError(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("failed to create mock database: %v", err)
+	}
+	defer db.Close()
+
+	token := "test-refresh-token"
+	expectedErr := errors.New("database error")
+
+	mock.ExpectExec("UPDATE refresh_tokens").
+		WithArgs(token).
+		WillReturnError(expectedErr)
+
+	queries := New(db)
+	err = queries.RevokeRefreshToken(context.Background(), token)
+
+	if !errors.Is(err, expectedErr) {
+		t.Errorf("expected %v, got %v", expectedErr, err)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}

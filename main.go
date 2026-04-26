@@ -28,11 +28,12 @@ type apiConfig struct {
 }
 
 type User struct {
-	ID        uuid.UUID `json:"id"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Email     string    `json:"email"`
-	Token	  string	`json:"token"`
+	ID            uuid.UUID `json:"id"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	Email         string    `json:"email"`
+	Token	      string	`json:"token"`
+	RefreshToken  string    `json:"refresh_token"`
 }
 
 type Chirp struct {
@@ -354,7 +355,6 @@ func (cfg *apiConfig) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	type reqParameters struct {
 		Email            string `json:"email"`
 		Password         string `json:"password"`
-		ExpiresInSeconds int   `json:"expires_in_seconds,omitempty"`
 	}
 	type resParameters struct {
 		Error string `json:"error,omitempty"`
@@ -409,12 +409,7 @@ func (cfg *apiConfig) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		Email:     user.Email,
 	}
 
-	var expiresIn time.Duration
-	if reqParams.ExpiresInSeconds != 0 {
-		expiresIn = time.Duration(reqParams.ExpiresInSeconds) * time.Second
-	} else {
-		expiresIn = 3600 * time.Second // default to 1 hour
-	}
+	expiresIn := 3600 * time.Second // default to 1 hour
 
 	createdJWT, err := auth.MakeJWT(gotUser.ID, cfg.jwtSecret, expiresIn)
 	if err != nil {
@@ -423,7 +418,23 @@ func (cfg *apiConfig) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	refreshToken := auth.MakeRefreshToken()
+
 	gotUser.Token = createdJWT
+	gotUser.RefreshToken = refreshToken
+
+	createdRefreshToken, err := cfg.db.CreateRefreshToken(r.Context(), database.CreateRefreshTokenParams{
+		Token:     refreshToken,
+		UserID:    gotUser.ID,
+		ExpiresAt: time.Now().Add(60 * 24 * time.Hour), // refresh token valid for 60 days
+	})
+	if err != nil {
+		log.Printf("Error creating refresh token in DB: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	log.Printf("Created refresh token: %s for user ID: %s", createdRefreshToken.Token, gotUser.ID)
 
 	dat, marshalErr := json.Marshal(gotUser)
 	if marshalErr != nil {
@@ -435,6 +446,85 @@ func (cfg *apiConfig) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	w.Write(dat)
+}
+
+func (cfg *apiConfig) handleRefresh(w http.ResponseWriter, r *http.Request) {
+	// check for authorization header only. it doesn't accept a body.
+
+	curRefreshToken, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		log.Printf("Error getting refresh token: %v", err)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	tokenData, err := cfg.db.GetRefreshTokenByToken(r.Context(), curRefreshToken)
+	if err != nil {
+		// if the token is not found in the database, it's invalid
+		log.Printf("Error getting refresh token from DB: %v", err)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	// check if the token is expired
+	if time.Now().After(tokenData.ExpiresAt) {
+		log.Printf("Refresh token expired: %s", curRefreshToken)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	// check if the token was revoked - using the revoked_at field. if it's not null, the token is revoked.
+	if tokenData.RevokedAt.Valid {
+		log.Printf("Refresh token revoked at %v: %s", tokenData.RevokedAt.Time, curRefreshToken)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	userID := tokenData.UserID
+
+	newJWT, err := auth.MakeJWT(userID, cfg.jwtSecret, 3600*time.Second)
+	if err != nil {
+		log.Printf("Error creating new JWT: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	type resParameters struct {
+		Token string `json:"token"`
+	}
+
+	resParams := resParameters{
+		Token: newJWT,
+	}
+
+	dat, marshalErr := json.Marshal(resParams)
+	if marshalErr != nil {
+		log.Printf("Error marshaling JSON: %v", marshalErr)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write(dat)
+}
+
+func (cfg *apiConfig) handleRevocation(w http.ResponseWriter, r *http.Request) {
+	curToken, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		log.Printf("Error getting refresh token for revocation: %v", err)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	err = cfg.db.RevokeRefreshToken(r.Context(), curToken)
+	if err != nil {
+		log.Printf("Error revoking refresh token in DB: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func main() {
@@ -483,6 +573,7 @@ func main() {
 
 	// Notice we use HandleFunc here because these are now standard handlers, not middlewares
 	mux.HandleFunc("GET /admin/metrics", apiCfg.handlerGetMetrics)
+
 	mux.HandleFunc("POST /admin/reset", apiCfg.handlerReset)
 
 	mux.HandleFunc("POST /api/chirps", apiCfg.handleValidation)
@@ -494,6 +585,10 @@ func main() {
 	mux.HandleFunc("GET /api/chirps", apiCfg.handleGetChirps)
 
 	mux.HandleFunc("GET /api/chirps/{id}", apiCfg.handleGetChirpByID)
+
+	mux.HandleFunc("POST /api/refresh", apiCfg.handleRefresh)
+
+	mux.HandleFunc("POST /api/revoke", apiCfg.handleRevocation)
 
 	s := http.Server{
 		Addr:    "0.0.0.0:8080",
