@@ -121,6 +121,20 @@ func (cfg *apiConfig) handleValidation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Verify user exists before creating chirp
+	_, err = cfg.db.GetUserByID(r.Context(), userUUID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			log.Printf("User not found: %s", userUUID)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		log.Printf("Error getting user by ID: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
 	decoder := json.NewDecoder(r.Body)
 	reqParams := reqParameters{}
 	err = decoder.Decode(&reqParams)
@@ -384,6 +398,11 @@ func (cfg *apiConfig) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 
 	user, err := cfg.db.GetUserByEmail(r.Context(), reqParams.Email)
 	if err != nil {
+		if err == sql.ErrNoRows {
+			log.Printf("User not found: %s", reqParams.Email)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		log.Printf("Error getting user by email: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
@@ -460,9 +479,13 @@ func (cfg *apiConfig) handleRefresh(w http.ResponseWriter, r *http.Request) {
 
 	tokenData, err := cfg.db.GetRefreshTokenByToken(r.Context(), curRefreshToken)
 	if err != nil {
-		// if the token is not found in the database, it's invalid
+		if err == sql.ErrNoRows {
+			log.Printf("Refresh token not found in DB: %s", curRefreshToken)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		log.Printf("Error getting refresh token from DB: %v", err)
-		w.WriteHeader(http.StatusUnauthorized)
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
@@ -520,6 +543,154 @@ func (cfg *apiConfig) handleRevocation(w http.ResponseWriter, r *http.Request) {
 	err = cfg.db.RevokeRefreshToken(r.Context(), curToken)
 	if err != nil {
 		log.Printf("Error revoking refresh token in DB: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (cfg *apiConfig) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
+	// req needs to have the access token, new email and new password. all fields are optional except the access token. if email or password is not provided, it won't be updated.
+
+	type reqParameters struct {
+		Email    *string `json:"email,omitempty"`
+		Password *string `json:"password,omitempty"`
+	}
+	type resParameters struct {
+		Error string `json:"error,omitempty"`
+	}
+
+	token, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		log.Printf("Error getting access token: %v", err)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	userUUID, err := auth.ValidateJWT(token, cfg.jwtSecret)
+	if err != nil {
+		log.Printf("Error validating JWT: %v", err)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	reqParams := reqParameters{}
+	err = decoder.Decode(&reqParams)
+	if err != nil {
+		log.Printf("Error decoding reqParams: %v", err)
+		resParams := resParameters{
+			Error: "Something went wrong",
+		}
+
+		dat, marshalErr := json.Marshal(resParams)
+		if marshalErr != nil {
+			log.Printf("Error marshaling JSON: %v", marshalErr)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write(dat)
+		return
+	}
+
+	var email string
+	var hashedPassword string
+
+	if reqParams.Email != nil {
+		email = *reqParams.Email
+	}
+
+	if reqParams.Password != nil {
+		hashed, err := auth.HashPassword(*reqParams.Password)
+		if err != nil {
+			log.Printf("Error hashing new password: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		hashedPassword = hashed
+	}
+
+	updatedUser, err := cfg.db.UpdateUser(r.Context(), database.UpdateUserParams{
+		ID:             userUUID,
+		Email:          email,
+		HashedPassword: hashedPassword,
+	})
+	if err != nil {
+		log.Printf("Error updating user in DB: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	jsonUser := User{
+		ID:        updatedUser.ID,
+		CreatedAt: updatedUser.CreatedAt,
+		UpdatedAt: updatedUser.UpdatedAt,
+		Email:     updatedUser.Email,
+	}
+
+	dat, marshalErr := json.Marshal(jsonUser)
+	if marshalErr != nil {
+		log.Printf("Error marshaling JSON: %v", marshalErr)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write(dat)
+}
+
+func (cfg *apiConfig) handleDeleteChirp(w http.ResponseWriter, r *http.Request) {
+	token, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		log.Printf("Error getting access token: %v", err)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	userID, err := auth.ValidateJWT(token, cfg.jwtSecret)
+	if err != nil {
+		log.Printf("Error validating JWT: %v", err)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	idStr := r.PathValue("chirpID")
+	id, err := uuid.Parse(idStr)
+	if err != nil {
+		log.Printf("Invalid chirp ID: %v", err)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	// Verify chirp exists and belongs to the user
+	chirp, err := cfg.db.GetChirpByID(r.Context(), id)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		log.Printf("Error getting chirp: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	if chirp.UserID != userID {
+		log.Printf("User %s attempted to delete chirp owned by %s", userID, chirp.UserID)
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+
+	err = cfg.db.DeleteChirpByID(r.Context(), database.DeleteChirpByIDParams{
+		ID:     id,
+		UserID: userID,
+	})
+	if err != nil {
+		log.Printf("Error deleting chirp: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -589,6 +760,10 @@ func main() {
 	mux.HandleFunc("POST /api/refresh", apiCfg.handleRefresh)
 
 	mux.HandleFunc("POST /api/revoke", apiCfg.handleRevocation)
+
+	mux.HandleFunc("PUT /api/users", apiCfg.handleUpdateUser)
+
+	mux.HandleFunc("DELETE /api/chirps/{chirpID}", apiCfg.handleDeleteChirp)
 
 	s := http.Server{
 		Addr:    "0.0.0.0:8080",
